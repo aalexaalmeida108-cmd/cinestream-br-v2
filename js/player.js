@@ -13,6 +13,9 @@ const OVERVIEW_SHARDS = 16;
 // Built incrementally; a title missing from the map is simply "unknown" and
 // keeps the plain season 1 default.
 const AVAILABILITY_URL = 'data/availability.json';
+// Positive list of titles WatchPlay carries. An id absent from it answers 404
+// inside the frame, so the player routes to another source instead.
+const WATCHPLAY_INDEX_URL = 'data/watchplay.json';
 
 // Ordered by overall coverage. Every source is an independent catalog, so a
 // title missing from one usually plays on another; the buttons below the
@@ -50,6 +53,8 @@ let loadTimer = 0;
 let lastRecentKey = '';
 let episodeIndex = null;
 let availability = null;
+let watchplay = null;
+let sourceFallbackNote = '';
 let seasonNotice = '';
 let sourceIndex = 0;
 let audioMode = 'original';
@@ -92,11 +97,19 @@ function init() {
   loadEpisodeIndex();
 }
 
-// Loads the per-season episode counts, then applies the configuration. The
-// counts come first so the page never opens an episode that does not exist.
+// Loads the per-season episode counts and the WatchPlay catalog index before
+// applying the configuration. The index decides whether the WatchPlay tab can
+// play this title at all; the counts decide which episode exists.
 function loadEpisodeIndex() {
+  const catalogIndex = fetch(WATCHPLAY_INDEX_URL, { cache: 'force-cache' })
+    .then((response) => (response.ok ? response.json() : null))
+    .catch(() => null);
+
   if (config.type === 'movie') {
-    applyConfig();
+    catalogIndex.then((payload) => {
+      setWatchplayIndex(payload);
+      applyConfig();
+    });
     return;
   }
 
@@ -107,18 +120,83 @@ function loadEpisodeIndex() {
     .then((response) => (response.ok ? response.json() : null))
     .catch(() => null);
 
-  Promise.all([episodes, known]).then(([episodePayload, availabilityPayload]) => {
-    const counts = episodePayload && episodePayload.items
-      && episodePayload.items[String(config.tmdb)];
-    if (counts && counts.length) episodeIndex = counts;
+  Promise.all([episodes, known, catalogIndex]).then(
+    ([episodePayload, availabilityPayload, catalogPayload]) => {
+      const counts = episodePayload && episodePayload.items
+        && episodePayload.items[String(config.tmdb)];
+      if (counts && counts.length) episodeIndex = counts;
 
-    const entry = availabilityPayload && availabilityPayload.items
-      && availabilityPayload.items[String(config.tmdb)];
-    if (entry && !Array.isArray(entry)) availability = entry;
-    else if (Array.isArray(entry) && entry.length) availability = { vidsrc: entry };
+      const entry = availabilityPayload && availabilityPayload.items
+        && availabilityPayload.items[String(config.tmdb)];
+      availability = normalizeAvailability(entry);
+      setWatchplayIndex(catalogPayload);
+      applyConfig();
+    }
+  );
+}
 
-    applyConfig();
+// Older availability files keyed the source as "vidsrc.buzz"; the player asks
+// for "vidsrc". Fold both into one entry per source.
+function normalizeAvailability(entry) {
+  if (!entry) return null;
+  if (Array.isArray(entry)) return entry.length ? { vidsrc: entry.slice() } : null;
+  if (typeof entry !== 'object') return null;
+
+  const out = {};
+  Object.keys(entry).forEach((key) => {
+    const source = key === 'vidsrc.buzz' ? 'vidsrc' : key;
+    const list = Array.isArray(entry[key]) ? entry[key] : null;
+    if (!list || !list.length) return;
+    const merged = out[source] ? out[source].concat(list) : list.slice();
+    out[source] = Array.from(new Set(merged)).sort((a, b) => a - b);
   });
+  return Object.keys(out).length ? out : null;
+}
+
+// A positive index: an id listed here opens on WatchPlay. An id in `unknown`
+// could not be probed, so WatchPlay stays available for it. Without an index
+// (fetch failed), nothing is hidden.
+function setWatchplayIndex(payload) {
+  if (!payload || !Array.isArray(payload.movies) || !Array.isArray(payload.series)) return;
+  watchplay = {
+    movies: new Set(payload.movies.map(String)),
+    series: new Set(payload.series.map(String)),
+    unknown: new Set((payload.unknown || []).map(String))
+  };
+}
+
+function watchplayHas(cfg) {
+  if (!cfg || !watchplay) return true;
+  if (!cfg.tmdb) return false;
+  if (watchplay.unknown.has(cfg.tmdb)) return true;
+  return cfg.type === 'movie'
+    ? watchplay.movies.has(cfg.tmdb)
+    : watchplay.series.has(cfg.tmdb);
+}
+
+function sourceAvailable(sourceId, cfg) {
+  if (sourceId === 'watchplay') return watchplayHas(cfg);
+  return true;
+}
+
+// VidLink carried every title WatchPlay was missing in the probe, so it is the
+// first fallback; VidSrc comes second.
+function fallbackSourceIndex(cfg) {
+  const order = ['vidlink', 'vidsrc'];
+  for (const id of order) {
+    const index = SOURCES.findIndex((source) => source.id === id);
+    if (index >= 0 && sourceAvailable(id, cfg)) return index;
+  }
+  return -1;
+}
+
+function fallbackNote(index) {
+  let note = 'O WatchPlay não tem este título; abrimos no '
+    + SOURCES[index].label + '.';
+  if (SOURCES[index].id === 'vidlink') {
+    note += ' O VidLink pode abrir um anúncio em outra aba.';
+  }
+  return note;
 }
 
 function readConfig() {
@@ -151,6 +229,19 @@ function applyConfig() {
   el.kind.textContent = kindLabel(config.type);
 
   clampToKnownEpisodes();
+
+  // WatchPlay only carries part of the catalog. When it cannot play this
+  // title, move to a source that has it instead of opening a dead frame.
+  if (SOURCES[sourceIndex] && !sourceAvailable(SOURCES[sourceIndex].id, config)) {
+    const better = fallbackSourceIndex(config);
+    if (better >= 0) {
+      sourceFallbackNote = fallbackNote(better);
+      sourceIndex = better;
+      updateSourceTabs();
+      updateAudioHint();
+      updateSourceNote();
+    }
+  }
 
   const url = buildPlayerUrl();
   if (!url) {
@@ -195,16 +286,19 @@ function seasonsOnSource(sourceId) {
 }
 
 // Picks the source most likely to carry `season`. A source known to list the
-// season wins; then VidLink, which carries a much wider TV library than the
-// default; then anything not yet mapped. Returns -1 when every source is known
-// to lack it.
+// season wins; then the WatchPlay when it carries the title (todas as temporadas
+// são tratadas como disponíveis nele); depois VidLink, que tem catálogo de TV
+// mais amplo que o padrão; então qualquer fonte não mapeada. Retorna -1 quando
+// toda fonte é conhecida por não tê-lo.
 function pickSourceForSeason(season) {
   for (let index = 0; index < SOURCES.length; index += 1) {
     const list = seasonsOnSource(SOURCES[index].id);
     if (list && list.includes(season)) return index;
   }
+  const watchplay = SOURCES.findIndex((source) => source.id === 'watchplay');
+  if (watchplay >= 0 && sourceAvailable('watchplay', config)) return watchplay;
   const vidlink = SOURCES.findIndex((source) => source.id === 'vidlink');
-  if (vidlink >= 0 && !seasonsOnSource('vidlink')) return vidlink;
+  if (vidlink >= 0 && sourceAvailable('vidlink', config)) return vidlink;
   for (let index = 0; index < SOURCES.length; index += 1) {
     if (!seasonsOnSource(SOURCES[index].id)) return index;
   }
@@ -220,11 +314,17 @@ function clampToKnownEpisodes() {
   // missing season on one source usually exists on another.
   const current = SOURCES[sourceIndex].id;
   const here = seasonsOnSource(current);
-  if (here && !here.includes(config.season)) {
+  const watchplayCarries = current === 'watchplay' && sourceAvailable(current, config);
+
+  if (watchplayCarries) {
+    // WatchPlay não expõe lista de temporadas; se o título está nele, consideramos
+    // a temporada pedida disponível e seguimos adiante.
+  } else if (here && !here.includes(config.season)) {
     const better = pickSourceForSeason(config.season);
     if (better >= 0 && better !== sourceIndex) {
       seasonNotice = 'A temporada ' + config.season + ' não está no ' + SOURCES[sourceIndex].label
         + '; abrimos no ' + SOURCES[better].label + '.';
+      sourceFallbackNote = '';
       sourceIndex = better;
       updateSourceTabs();
       updateAudioHint();
@@ -554,6 +654,11 @@ function saveAudioPref(value) {
 // to run without its own origin. The note tells the viewer what to expect.
 function updateSourceNote() {
   if (!el.sourceNote) return;
+  if (sourceFallbackNote) {
+    el.sourceNote.textContent = sourceFallbackNote;
+    el.sourceNote.hidden = false;
+    return;
+  }
   const source = SOURCES[sourceIndex];
   if (source && source.id === 'vidlink') {
     el.sourceNote.textContent = 'O player do VidLink pode abrir um anúncio em outra aba '
@@ -592,10 +697,22 @@ function onAudioChange() {
   saveAudioPref(audioMode);
   updateAudioHint();
   const url = buildPlayerUrl();
-  if (url) {
-    el.externalLink.href = url;
-    loadPlayer(url);
+  if (!url) return;
+
+  // O WatchPlay não recebe parâmetro de idioma: entregar "pt" nele recarrega
+  // o frame com a mesma URL, só gerando atraso. Se o viewer pediu português,
+  // movemos para o VidSrc (que aceita ?ad=pt) em vez de recarregar à toa.
+  const source = SOURCES[sourceIndex];
+  if (audioMode === 'pt' && source && source.id === 'watchplay') {
+    const vidsrc = SOURCES.findIndex((s) => s.id === 'vidsrc');
+    if (vidsrc >= 0) {
+      selectSource(vidsrc);
+      return;
+    }
   }
+
+  if (el.externalLink.href !== url) el.externalLink.href = url;
+  loadPlayer(url);
 }
 
 function resolveInitialSource() {
@@ -640,16 +757,44 @@ function buildSourceTabs() {
 function updateSourceTabs() {
   if (!el.sourceTabs) return;
   Array.from(el.sourceTabs.children).forEach((button, index) => {
+    const source = SOURCES[index];
     const active = index === sourceIndex;
+    const available = !config || !source || sourceAvailable(source.id, config);
     button.classList.toggle('is-active', active);
+    button.classList.toggle('is-unavailable', !available);
     button.setAttribute('aria-pressed', active ? 'true' : 'false');
+    button.title = available ? '' : 'Este título não está no WatchPlay; abre no VidLink.';
+    button.setAttribute('aria-label', available
+      ? source.label
+      : source.label + ' — título indisponível, abre no VidLink');
   });
 }
 
 function selectSource(index) {
-  if (index === sourceIndex || !SOURCES[index]) return;
-  sourceIndex = index;
-  saveSourcePref();
+  if (!SOURCES[index]) return;
+
+  const requested = SOURCES[index];
+  let target = index;
+  sourceFallbackNote = '';
+  if (!sourceAvailable(requested.id, config)) {
+    const better = fallbackSourceIndex(config);
+    if (better < 0) {
+      updateSourceTabs();
+      updateSourceNote();
+      return;
+    }
+    target = better;
+    sourceFallbackNote = fallbackNote(better);
+  }
+
+  if (target === sourceIndex) {
+    updateSourceTabs();
+    updateSourceNote();
+    return;
+  }
+
+  sourceIndex = target;
+  if (target === index) saveSourcePref();
   updateSourceTabs();
   updateAudioHint();
   updateSourceNote();
@@ -664,7 +809,14 @@ function selectSource(index) {
 }
 
 function cycleSource() {
-  selectSource((sourceIndex + 1) % SOURCES.length);
+  if (!config) return;
+  for (let step = 1; step <= SOURCES.length; step += 1) {
+    const index = (sourceIndex + step) % SOURCES.length;
+    if (sourceAvailable(SOURCES[index].id, config)) {
+      selectSource(index);
+      return;
+    }
+  }
 }
 
 function updateMeta() {

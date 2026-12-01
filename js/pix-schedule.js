@@ -1,9 +1,11 @@
 // PIX reminder schedule.
 //
-// The donation strip lives on a fixed calendar cycle: 3 days visible, then 28
-// days hidden, repeating every 31 days. The anchor is a plain date, so every
-// visitor sees the same window regardless of browser, cache or local storage,
-// and nothing has to be stored on the device.
+// Donation strip windows:
+//   - 01/12/2026 to 07/12/2026   (one week, active now)
+//   - 28/12/2026 to 03/01/2027   (one week)
+//   - From February 2027 onward: recurring monthly pattern
+//        * first week of the month (days 1-7)
+//        * week starting on day 28 (up to 7 days, may cross into next month)
 //
 // This file is loaded synchronously in <head> on purpose: it runs before the
 // first paint, so a hidden window never flashes the strip for a frame.
@@ -15,32 +17,66 @@
 (function () {
   'use strict';
 
-  // First day of a visible window. Change this one line to shift the calendar.
-  var ANCHOR = { year: 2026, month: 11, day: 10 };
-
-  var VISIBLE_DAYS = 3;
-  var HIDDEN_DAYS = 28;
-  var CYCLE_DAYS = VISIBLE_DAYS + HIDDEN_DAYS;
-
-  function dayNumber(now) {
-    // Date-only arithmetic in UTC so daylight saving never shifts the window.
-    var anchor = Date.UTC(ANCHOR.year, ANCHOR.month - 1, ANCHOR.day);
-    var today = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
-    return Math.round((today - anchor) / 86400000);
-  }
-
-  function positionInCycle(now) {
-    var day = dayNumber(now);
-    return ((day % CYCLE_DAYS) + CYCLE_DAYS) % CYCLE_DAYS;
-  }
-
   function isVisible(now) {
-    return positionInCycle(now || new Date()) < VISIBLE_DAYS;
+    var d = new Date(now || new Date());
+    var y = d.getFullYear();
+    var m = d.getMonth();   // 0 = January
+    var day = d.getDate();
+    var nowMs = d.getTime();
+
+    // Fixed campaign windows for December 2026 / January 2027.
+    if (y === 2026 && m === 11) { // December
+      return day <= 7 || day >= 28;
+    }
+    if (y === 2027 && m === 0) {  // January
+      return day <= 3;
+    }
+
+    // From February 2027 onward: recurring monthly pattern.
+    // First week: days 1-7.
+    if (day >= 1 && day <= 7) return true;
+
+    // Week starting on day 28: up to 7 days, may cross into next month.
+    var start28 = new Date(y, m, 28).getTime();
+    var diff28 = Math.round((nowMs - start28) / 86400000);
+    if (diff28 >= 0 && diff28 < 7) return true;
+
+    return false;
   }
 
   function daysUntilVisible(now) {
-    var position = positionInCycle(now || new Date());
-    return position < VISIBLE_DAYS ? 0 : CYCLE_DAYS - position;
+    var d = new Date(now || new Date());
+    var y = d.getFullYear();
+    var m = d.getMonth();
+    var day = d.getDate();
+    var nowMs = d.getTime();
+
+    // December 2026
+    if (y === 2026 && m === 11) {
+      if (day <= 7) return 0;
+      if (day >= 28) return 0;
+      return 28 - day; // days until day 28
+    }
+    // January 2027
+    if (y === 2027 && m === 0) {
+      if (day <= 3) return 0;
+      // Next visible window: 1st of February
+      var next = new Date(y, 1, 1).getTime();
+      return Math.round((next - nowMs) / 86400000);
+    }
+
+    // From February onward: check next day 1 or day 28.
+    var start1 = new Date(y, m, 1).getTime();
+    var start28 = new Date(y, m, 28).getTime();
+    var diff1 = Math.round((start1 - nowMs) / 86400000);
+    var diff28 = Math.round((start28 - nowMs) / 86400000);
+
+    if (diff1 >= 0) return diff1;          // upcoming 1st of this month
+    if (diff28 >= 0) return diff28;        // upcoming 28th of this month
+
+    // Neither passed yet this month: next month's 1st.
+    var nextMonth1 = new Date(y, m + 1, 1).getTime();
+    return Math.round((nextMonth1 - nowMs) / 86400000);
   }
 
   function forcedState() {
@@ -64,9 +100,6 @@
   window.CinePix = {
     isVisible: isVisible,
     daysUntilVisible: daysUntilVisible,
-    positionInCycle: positionInCycle,
-    anchor: ANCHOR,
-    cycleDays: CYCLE_DAYS,
-    visibleDays: VISIBLE_DAYS
+    forced: forced
   };
 })();
